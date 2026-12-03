@@ -46,8 +46,9 @@ log = logging.getLogger("jax-aiter.mha_v2")
 # Two classes of reason to decline the ASM v3 backward, kept apart because they
 # carry very different confidence:
 #
-#   hard    -- no ASM binary exists for the config (dropout, bias, sliding
-#              window). Never overridable.
+#   hard    -- no ASM binary exists for the config (dropout, bias). Never
+#              overridable. Sliding windows go to ASM (gfx950 hd128 native
+#              swa/swa_br, ROCm/aiter#7215) unless JA_MHA_BWD_ASM_SWA=0.
 #   suspect -- ``c5bc2e2`` (2026-03-11) measured wrong gradients for causal
 #              gfx950 and fell back to CK: batched ``seqlen_q > seqlen_k``, and
 #              varlen ``max_seqlen_k > 256`` in group mode. That measurement was
@@ -158,6 +159,23 @@ def _resolve_bwd_dispatch(hard_block: bool, suspect_block: bool):
     bf16_cvt = (0 if get_gfx() == "gfx950" else 1) if cvt_env is None else int(cvt_env)
 
     return use_v3, atomic, bf16_cvt
+
+
+def _is_window(wl, wr) -> bool:
+    return (wl > 0) or (wr >= 0 and wr != -1)
+
+
+def _swa_blocks_asm_bwd(wl, wr) -> bool:
+    """Whether a sliding window keeps the backward off ASM v3.
+
+    Since ROCm/aiter#7215 (f705d6b7a) AITER ships native gfx950 window backward
+    binaries for hd128 bf16/fp16: top-left (mask 3, ``swa``) and bottom-right
+    (mask 4, ``swa_br``), a16 and a32, batch and group mode. Any other window
+    config finds no row in AITER's dispatch table, ``fmha_v3_bwd`` returns -1
+    and ``mha_bwd`` runs CK. ``JA_MHA_BWD_ASM_SWA=0`` restores the old hard
+    block (CK for every window).
+    """
+    return _is_window(wl, wr) and os.environ.get("JA_MHA_BWD_ASM_SWA", "1") == "0"
 
 
 # gfx950 has group-mode ASM backwards for equal QK/V head dims (192/192 among
@@ -618,7 +636,7 @@ def _flash_attn_backward(dout, q, k, v, out, lse,
     _, sq, hq, dq = q.shape
     _, sk, hk, _ = k.shape
 
-    swa = (wl > 0) or (wr >= 0 and wr != -1)
+    swa = _swa_blocks_asm_bwd(wl, wr)
     # gfx950 1-block override: sk<=256 with hd in (64,128]
     is_950_1block = (
         get_gfx() == "gfx950" and sk <= 256
@@ -952,13 +970,15 @@ def _flash_attn_varlen_bwd(max_seqlen_q, max_seqlen_k, dropout_p,
     _, _, hq, dq = q_p.shape if q_p.ndim == 4 else (None, None, q_p.shape[1], q_p.shape[2])
     hk = k_p.shape[1] if k_p.ndim == 3 else k_p.shape[2]
 
-    swa = (window_size[0] > 0) or (window_size[1] >= 0 and window_size[1] != -1)
+    swa = _swa_blocks_asm_bwd(window_size[0], window_size[1])
     hard_block = res_dp > 0 or swa
     # The causal/gfx950/max_seqlen_k>256 block was retested on v0.1.19 and
     # cleared; see the dispatch notes above.
     use_v3, bwd_atomic, bf16_cvt = _resolve_bwd_dispatch(hard_block, suspect_block=False)
+    # No 192/192 window kernel exists, so padding V would only feed CK wider tensors.
     pad_to = _varlen_bwd_pad_v_to(q_p, v_p, use_v3=use_v3, atomic_fp32=bwd_atomic,
-                                  hard_block=hard_block, deterministic=res_det)
+                                  hard_block=hard_block or _is_window(*window_size),
+                                  deterministic=res_det)
     if pad_to is not None:
         v_p, out_p, dout = (_widen_last(x, pad_to) for x in (v_p, out_p, dout))
 
@@ -1054,14 +1074,15 @@ def _favr_bwd(max_sq, max_sk, dropout_p, softmax_scale, causal, window_size,
     zero_tensors = _zero_pad(cu_q_log)
     cu_q_log, cu_k_log = _logical_or_empty(cu_q_log), _logical_or_empty(cu_k_log)
     wl, wr = window_size
-    swa = (wl > 0) or (wr >= 0 and wr != -1)
+    swa = _swa_blocks_asm_bwd(wl, wr)
     hard_block = dropout_p > 0 or swa
     # The causal/gfx950/max_seqlen_k>256 block was retested on v0.1.19 and
     # cleared; see the dispatch notes above.
     use_v3, bwd_atomic, bf16_cvt = _resolve_bwd_dispatch(hard_block, suspect_block=False)
     hd_v = v.shape[-1]
     pad_to = _varlen_bwd_pad_v_to(q, v, use_v3=use_v3, atomic_fp32=bwd_atomic,
-                                  hard_block=hard_block, deterministic=False)
+                                  hard_block=hard_block or _is_window(wl, wr),
+                                  deterministic=False)
     if pad_to is not None:
         v, out, dout = (_widen_last(x, pad_to) for x in (v, out, dout))
     cfg = MhaBwdConfig(
