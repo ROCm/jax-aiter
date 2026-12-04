@@ -112,6 +112,8 @@ def test_a6w4_rejects_unsupported_launch_contracts_before_allocation():
     args = (placeholder,) * 4
     with pytest.raises(ValueError, match="2 GiB"):
         gemm_a6w4_packed(*args, m=65792, n=16384, k=128)
+    with pytest.raises(ValueError, match="packed operands exceed"):
+        gemm_a6w4_packed(*args, m=65536, n=256, k=65536)
     with pytest.raises(ValueError, match="int32"):
         gemm_a6w4_packed(*args, m=1, n=1, k=(1 << 32) + 128)
     with pytest.raises(ValueError, match="padded K"):

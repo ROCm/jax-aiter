@@ -21,6 +21,7 @@ import pytest
 from jax_aiter.ops.gemm_mxfp6 import (
     default_mxfp6_gemm_kernel,
     gemm_mxfp6,
+    gemm_mxfp6_packed,
     load_mxfp6_gemm_config,
     load_mxfp6_gemm_configs,
     mxfp6_gemm_pack_size,
@@ -61,6 +62,31 @@ def test_customer_mxfp6_tuning_overrides_aiter_table(tmp_path):
     loaded = load_mxfp6_gemm_configs([pretrained, customer], device=("gfx950", 256))
     assert loaded[(512, 5120, 5120)] == "customer_kernel"
     assert loaded[(256, 256, 128)] == "untouched_kernel"
+
+
+def test_mxfp6_tuning_ignores_split_k_rows_for_other_gpus(tmp_path):
+    config = tmp_path / "tuned.csv"
+    config.write_text(
+        "gfx,cu_num,M,N,K,kernelId,splitK,us,kernelName,tflops,bw,errRatio\n"
+        "gfx950,256,256,256,128,1,0,1.0,kernel_for_this_gpu,1,1,0\n"
+        "gfx942,304,256,256,128,2,2,1.0,split_kernel_for_other_gpu,1,1,0\n",
+        encoding="utf-8",
+    )
+    loaded = load_mxfp6_gemm_config(config, device=("gfx950", 256))
+    assert loaded == {(256, 256, 128): "kernel_for_this_gpu"}
+    with pytest.raises(ValueError, match="splitK"):
+        load_mxfp6_gemm_config(config, device=("gfx942", 304))
+
+
+def test_mxfp6_rejects_launches_beyond_2gib_before_allocation():
+    placeholder = jax.ShapeDtypeStruct((0,), jnp.uint8)
+    args = (placeholder,) * 4
+    with pytest.raises(ValueError, match="output exceeds"):
+        gemm_mxfp6_packed(*args, m=65792, n=16384, k=128)
+    with pytest.raises(ValueError, match="packed operands exceed"):
+        gemm_mxfp6_packed(*args, m=65536, n=256, k=65536)
+    with pytest.raises(ValueError, match="positive dimensions"):
+        gemm_mxfp6_packed(*args, m=0, n=1, k=128)
 
 
 def test_mxfp6_gemm_pack_sizes_include_abi_guard_tiles():

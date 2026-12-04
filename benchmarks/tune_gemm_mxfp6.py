@@ -164,7 +164,9 @@ def _candidates(m: int, n: int, k: int) -> list[str]:
                     int(row[key]) for key in ("swizzle_max_M", "swizzle_max_N", "swizzle_max_K")
                 )
                 # Zero max-K means that this kernel has no shape restriction.
-                if limits[2] > 0 and any(value > limit for value, limit in zip(padded, limits)):
+                if limits[2] > 0 and padded[2] <= limits[2] and any(
+                    value > limit for value, limit in zip(padded[:2], limits[:2])
+                ):
                     continue
             valid.append(row["knl_name"])
     return list(dict.fromkeys(valid))

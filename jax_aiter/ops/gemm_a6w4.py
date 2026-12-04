@@ -32,11 +32,13 @@ from ..ffi.registry import register_ffi_target
 from .gemm_mxfp6 import (
     _K_GUARD_TILES,
     _K_TILE,
+    _MAX_BUFFER_BYTES,
     _SCALE_TILE_BYTES,
     _TILE,
     _ceil,
     load_mxfp6_gemm_config,
     load_mxfp6_gemm_configs,
+    mxfp6_gemm_pack_size,
     quantize_mxfp6_gemm,
 )
 
@@ -44,7 +46,6 @@ from .gemm_mxfp6 import (
 DEFAULT_ROUND_MODE = 1
 
 _PACKED_W_TILE_BYTES = 16384
-_MAX_BUFFER_BYTES = 1 << 31
 _MAX_KERNEL_K = (1 << 31) - 1
 _GROUPED_SWIZZLE_MAX_M = 131072
 _GROUPED_SWIZZLE_MAX_N = 16384
@@ -67,11 +68,15 @@ def mxfp4_gemm_pack_size(rows: int, k: int) -> tuple[int, int]:
         raise ValueError(
             f"mxfp4_gemm_pack_size requires positive dimensions, got {(rows, k)}"
         )
-    tiles = _ceil(rows, _TILE) // _TILE * (_ceil(k, _K_TILE) // _K_TILE + _K_GUARD_TILES)
-    sizes = (tiles * _PACKED_W_TILE_BYTES, tiles * _SCALE_TILE_BYTES)
+    sizes = _mxfp4_pack_bytes(rows, k)
     if max(sizes) > _MAX_BUFFER_BYTES:
         raise ValueError("mxfp4_gemm_pack_size exceeds the kernel's 2 GiB range")
     return sizes
+
+
+def _mxfp4_pack_bytes(rows: int, k: int) -> tuple[int, int]:
+    tiles = _ceil(rows, _TILE) // _TILE * (_ceil(k, _K_TILE) // _K_TILE + _K_GUARD_TILES)
+    return tiles * _PACKED_W_TILE_BYTES, tiles * _SCALE_TILE_BYTES
 
 
 def _normalize_round_mode(round_mode) -> int:
@@ -202,6 +207,8 @@ def _validate_launch(m: int, n: int, k: int) -> tuple[int, int]:
         raise ValueError(f"gemm_a6w4 K is outside the int32 kernel ABI: {k}")
     if _ceil(k, _K_TILE) > _MAX_KERNEL_K:
         raise ValueError(f"gemm_a6w4 padded K is outside the int32 kernel ABI: {_ceil(k, _K_TILE)}")
+    if max(mxfp6_gemm_pack_size(m, k) + _mxfp4_pack_bytes(n, k)) > _MAX_BUFFER_BYTES:
+        raise ValueError("gemm_a6w4 packed operands exceed the kernel's 2 GiB address range")
     pad_m, pad_n = _ceil(m, _TILE), _ceil(n, _TILE)
     if pad_m * pad_n * 2 > _MAX_BUFFER_BYTES:
         raise ValueError("gemm_a6w4 output exceeds the kernel's 2 GiB address range")

@@ -34,6 +34,7 @@ _K_TILE = 128
 _K_GUARD_TILES = 2
 _PACKED_TILE_BYTES = 24576
 _SCALE_TILE_BYTES = 1024
+_MAX_BUFFER_BYTES = 1 << 31
 _DEFAULT_KERNEL = "_ZN5aiter29f6gemm_bf16_per1x32Fp6_dmabigE"
 _SAFE_FALLBACK_KERNEL = "_ZN5aiter34f6gemm_bf16_per1x32Fp6_dmabig_swz0E"
 
@@ -111,10 +112,10 @@ def load_mxfp6_gemm_config(path, *, device: tuple[str, int] | None = None) -> di
         selected: dict[tuple[int, int, int], str] = {}
         for line_number, row in enumerate(reader, start=2):
             if aiter_config:
-                if int(row["splitK"]) != 0:
-                    raise ValueError(f"{config}:{line_number} has unsupported splitK")
                 if (row["gfx"].strip(), int(row["cu_num"])) != device:
                     continue
+                if int(row["splitK"]) != 0:
+                    raise ValueError(f"{config}:{line_number} has unsupported splitK")
                 kernel = row["kernelName"].strip()
             else:
                 kernel = row["kernel_name"].strip()
@@ -204,10 +205,22 @@ def _select_kernel(m: int, n: int, k: int, kernel_name: str | None) -> str:
     return default_mxfp6_gemm_kernel(m, n, k)
 
 
+def _validate_launch(m: int, n: int, k: int) -> tuple[int, int]:
+    """Reject launches whose buffers exceed the kernel's 2 GiB address range."""
+    if m <= 0 or n <= 0 or k <= 0:
+        raise ValueError(f"gemm_mxfp6 requires positive dimensions, got {(m, n, k)}")
+    padded_m, _, a_bytes, _ = _layout(m, k)
+    padded_n, _, b_bytes, _ = _layout(n, k)
+    if max(a_bytes, b_bytes) > _MAX_BUFFER_BYTES:
+        raise ValueError("gemm_mxfp6 packed operands exceed the kernel's 2 GiB address range")
+    if padded_m * padded_n * 2 > _MAX_BUFFER_BYTES:
+        raise ValueError("gemm_mxfp6 output exceeds the kernel's 2 GiB address range")
+    return padded_m, padded_n
+
+
 @functools.lru_cache(maxsize=None)
 def _gemm_call(m: int, n: int, k: int, kernel_name: str):
-    padded_m = _layout(m, k)[0]
-    padded_n = _ceil(n, _TILE)
+    padded_m, padded_n = _validate_launch(m, n, k)
     _ensure_registered()
     return jax.ffi.ffi_call(
         "Mxfp6GemmFwdJA",
@@ -219,6 +232,7 @@ def _gemm_call(m: int, n: int, k: int, kernel_name: str):
 def gemm_mxfp6_packed(a_packed, b_packed, a_scale, b_scale, *, m: int, n: int, k: int,
                       kernel_name: str | None = None):
     """Launch A6W6 from packed operands returned by :func:`quantize_mxfp6_gemm`."""
+    _validate_launch(m, n, k)
     selected = _select_kernel(m, n, k, kernel_name)
     call, _, _ = _gemm_call(m, n, k, selected)
     padded = call(
@@ -245,6 +259,7 @@ def gemm_mxfp6(a, b, *, kernel_name: str | None = None):
         raise ValueError("gemm_mxfp6 requires two bfloat16 rank-2 operands")
     if a.shape[1] != b.shape[1]:
         raise ValueError(f"gemm_mxfp6 K mismatch: {a.shape} vs {b.shape}")
+    _validate_launch(a.shape[0], b.shape[0], a.shape[1])
     a_packed, a_scale = quantize_mxfp6_gemm(a)
     b_packed, b_scale = quantize_mxfp6_gemm(b)
     return gemm_mxfp6_packed(

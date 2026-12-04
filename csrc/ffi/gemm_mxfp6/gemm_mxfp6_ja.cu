@@ -34,6 +34,7 @@ constexpr int64_t kKTile = 128;
 constexpr int64_t kKGuardTiles = 2;
 constexpr int64_t kPackedTileBytes = 24576;
 constexpr int64_t kScaleTileBytes = 1024;
+constexpr int64_t kMaxBufferBytes = int64_t{1} << 31;  // buffer-resource address range
 constexpr int kMaxDevices = 16;
 constexpr char kDefaultKernel[] = "_ZN5aiter29f6gemm_bf16_per1x32Fp6_dmabigE";
 
@@ -135,6 +136,10 @@ bool bf16_matrix(const ffi::AnyBuffer& buffer, int64_t rows, int64_t cols) {
          static_cast<int64_t>(buffer.size_bytes()) == rows * cols * 2;
 }
 
+bool fits_buffer(const ffi::AnyBuffer& buffer) {
+  return static_cast<int64_t>(buffer.size_bytes()) <= kMaxBufferBytes;
+}
+
 struct KernelEntry {
   std::unique_ptr<AiterAsmKernel> kernel;
   int tile_m;
@@ -232,6 +237,11 @@ ffi::Error Mxfp6GemmFwd_Bridge(hipStream_t stream, ffi::AnyBuffer a, ffi::AnyBuf
       !bf16_matrix(*out, padded_m, padded_n)) {
     return ffi::Error(ffi::ErrorCode::kInvalidArgument,
                       "MXFP6 GEMM packed operands or padded output have invalid shapes");
+  }
+  if (!fits_buffer(a) || !fits_buffer(b) || !fits_buffer(a_scale) || !fits_buffer(b_scale) ||
+      !fits_buffer(*out)) {
+    return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                      "MXFP6 GEMM: each buffer must fit within the kernel's 2 GiB address range");
   }
   int device = device_from_ptr(a.untyped_data());
   if (device < 0 || device >= kMaxDevices || hipSetDevice(device) != hipSuccess) {
