@@ -256,7 +256,14 @@ ffi::Error Mxfp6GemmFwd_Bridge(hipStream_t stream, ffi::AnyBuffer a, ffi::AnyBuf
   }
   const std::string kernel_name =
       kernel_name_attr.empty() ? kDefaultKernel : std::string(kernel_name_attr);
-  auto& cache = kernel_cache(device);
+  KernelCache* cache_ptr;
+  try {
+    aiter_detail::AiterThrowGuard throw_guard;
+    cache_ptr = &kernel_cache(device);
+  } catch (const std::exception& error) {
+    return ffi::Error(ffi::ErrorCode::kInternal, error.what());
+  }
+  auto& cache = *cache_ptr;
   const auto it = cache.find(kernel_name);
   if (it == cache.end()) {
     return ffi::Error(ffi::ErrorCode::kInvalidArgument,
