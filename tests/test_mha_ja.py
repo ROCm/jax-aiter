@@ -37,7 +37,8 @@ def _asm_bwd_eligible(*, d, sq, sk, hq, hk, causal=False, dropout_p=0.0,
     if dropout_p > 0 or has_bias or has_alibi:
         return False
     wl, wr = window_size
-    if wl > 0 or (wr >= 0 and wr != -1):
+    # Windows have native ASM backwards for hd128 only (ROCm/aiter#7215).
+    if (wl > 0 or (wr >= 0 and wr != -1)) and d != 128:
         return False
     if causal and sq > sk:
         return False
@@ -359,6 +360,59 @@ def test_swa_bwd(dtype):
     dq, dk, dv = run_bwd(q, k_t, v, causal=True, window_size=(32, 0))
     assert jnp.all(jnp.isfinite(dq))
     assert jnp.all(jnp.isfinite(dk))
+
+
+# Sliding-window backward on the gfx950 ASM kernels (ROCm/aiter#7215). The
+# kernels exist for hd128 bf16/fp16, top-left (sq == sk) and bottom-right
+# (sq < sk) windows. JA_MHA_BWD_ASM_SWA=0 restores the CK backward. Before 7215
+# windows were a hard block because the ASM path gave wrong gradients, so
+# these compare all three gradients with the fp32 reference on both paths.
+SWA_BWD_ACCURACY = [
+    # b, sq,  sk,  hq, hk, window
+    (2, 256, 256, 4, 4, (32, 0)),     # top-left == bottom-right
+    (2, 512, 512, 8, 2, (127, 0)),    # GQA 4
+    (2, 128, 384, 8, 2, (63, 0)),     # bottom-right, sq < sk
+    (1, 1024, 1024, 20, 5, (255, 0)), # GQA 4, several window blocks
+]
+
+
+@pytest.mark.parametrize("asm_swa", ["1", "0"], ids=["asm", "ck"])
+@pytest.mark.parametrize("dtype", [jnp.float16, jnp.bfloat16], ids=["fp16", "bf16"])
+@pytest.mark.parametrize("b,sq,sk,hq,hk,window", SWA_BWD_ACCURACY)
+def test_swa_bwd_accuracy(monkeypatch, b, sq, sk, hq, hk, window, dtype, asm_swa):
+    """Windowed backward vs the fp32 reference, on ASM and with the CK escape hatch."""
+    monkeypatch.setenv("JA_MHA_BWD_ASM_SWA", asm_swa)
+    d = 128
+    q, k_t, v = make_qkv(b, sq, sk, hq, hk, d, dtype, seed=12)
+    scale = d ** (-0.5)
+    kw = dict(causal=True, window_size=window, softmax_scale=scale)
+    if asm_swa == "1":
+        kw = _bwd_kwargs_for_config(d=d, sq=sq, sk=sk, hq=hq, hk=hk, **kw)
+
+    def aiter_loss(q, k, v):
+        return jnp.sum(run_fwd(q, k, v, **kw))
+    def ref_loss(q, k, v):
+        # attention_ref needs equal head counts; repeat KV heads for GQA (the
+        # repeat's VJP sums dk/dv over each group, as the kernels do).
+        k, v = (jnp.repeat(x, hq // hk, axis=2) for x in (k, v))
+        return jnp.sum(attention_ref(q, k, v, causal=True, scale=scale,
+                                     window_size=window).astype(dtype))
+
+    grads = jax.grad(aiter_loss, argnums=(0, 1, 2))(q, k_t, v)
+    refs = jax.grad(ref_loss, argnums=(0, 1, 2))(q, k_t, v)
+    for n, g, r in zip(("dq", "dk", "dv"), grads, refs):
+        assert_close(g, r, dtype, n, bwd_factor=10)
+
+
+def test_swa_bwd_dispatch_flag(monkeypatch):
+    """Windows no longer hard-block ASM; JA_MHA_BWD_ASM_SWA=0 restores the block."""
+    from jax_aiter.mha.mha import _is_window, _swa_blocks_asm_bwd
+    assert _is_window(32, 0) and _is_window(-1, 4) and not _is_window(-1, -1)
+    monkeypatch.delenv("JA_MHA_BWD_ASM_SWA", raising=False)
+    assert not _swa_blocks_asm_bwd(32, 0)
+    monkeypatch.setenv("JA_MHA_BWD_ASM_SWA", "0")
+    assert _swa_blocks_asm_bwd(32, 0)
+    assert not _swa_blocks_asm_bwd(-1, -1)
 
 
 # ===========================================================================
@@ -936,9 +990,9 @@ class TestRegressions:
         dq, dk, dv = run_bwd(q, k_t, v, deterministic=True)
         assert jnp.all(jnp.isfinite(dq))
 
-    def test_swa_not_v3_bwd(self):
-        """SWA excluded from ASM v3 backward (wrong gradients on gfx950)."""
-        q, k_t, v = make_qkv(2, 128, 128, 4, 4, 128, jnp.bfloat16, seed=45)
+    def test_swa_hd64_bwd_falls_back(self):
+        """hd64 windows have no ASM binary: AITER must fall back to CK, not fail."""
+        q, k_t, v = make_qkv(2, 128, 128, 4, 4, 64, jnp.bfloat16, seed=45)
         dq, dk, dv = run_bwd(q, k_t, v, causal=True, window_size=(32, 0))
         assert jnp.all(jnp.isfinite(dq))
 
