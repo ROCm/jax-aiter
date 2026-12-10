@@ -6,12 +6,12 @@ Update this file whenever a hard JIT input changes. CPU CI checks these values
 against ``ci/jit_libs_manifest.py`` so a stale wheel binding cannot publish.
 """
 
-AITER_SHA = "6f8df0a089e173605d70ace04e1a48ac45bca564"
+AITER_SHA = "2749509b5a0542811f8b84df8f82551268081bd5"
 GPU_ARCHS = "gfx950"
 ROCM_VERSION = "10.0.0"
 ASSET_CONTRACT_VERSION = 2
 JIT_RECIPE_HASH = (
     "sha256:5e3fb8ed973c02478de6c3db7bc79990578412970f196a12ba104b09b8110c8a"
 )
-CACHE_ID = "52a0ab896ea69bbe"
+CACHE_ID = "e5594a6dde67f74d"
 RELEASE_TAG = f"jit-libs-{CACHE_ID}"
