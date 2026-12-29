@@ -7,7 +7,8 @@ The other FP4 GEMM tests check shapes and finiteness, compare the low-level
 each other, so an error that leaves finite numbers can pass them. Here each of
 the three products is compared with the float32 product of the BF16 inputs.
 MXFP4's rounding leaves a relative error of about 0.16 on normal data; a weight
-shuffled twice, or a Hadamard transform on one operand alone, about 1.4.
+shuffled twice, a Hadamard transform on one operand alone, or an operand split
+in its shuffled layout, about 1.4.
 """
 
 import contextlib
@@ -100,13 +101,16 @@ def test_a_contraction_that_is_no_multiple_of_256_is_refused(m, k, n):
 @pytest.mark.multigpu
 @pytest.mark.parametrize("weight", [P(), P("data", None), P(None, "data")],
                          ids=["replicated", "split_n", "split_k"])
-def test_sharded_matches_float32(weight):
-    """The gradient and the activation split on their tokens, as in data parallelism
-    and FSDP; the results sharded like the gradient, the activation and the weight."""
+@pytest.mark.parametrize("activation", [P("data", None), P(None, "data")],
+                         ids=["tokens", "hidden"])
+def test_sharded_matches_float32(activation, weight):
+    """The gradient split on its tokens, as in data parallelism and FSDP, and the
+    activation on its tokens or, where Shardy places it so, on its hidden dim; the
+    results sharded like the gradient, the activation and the weight."""
     if jax.device_count() < 4:
         pytest.skip("needs 4 devices")
     mesh = Mesh(np.asarray(jax.devices()[:4]), ("data",))
-    shardings = [NamedSharding(mesh, spec) for spec in (P("data", None), P("data", None), weight)]
+    shardings = [NamedSharding(mesh, spec) for spec in (P("data", None), activation, weight)]
     a, b, grad_out = _inputs(4096, 4096, 4096)
     errors = _errors(jax.device_put(a, shardings[1]), jax.device_put(b, shardings[2]),
                      jax.device_put(grad_out, shardings[0]), tuple(shardings))
