@@ -56,12 +56,20 @@ def gemm_fp4(a_packed, b_packed, a_scale, b_scale):
         a_scale:  [M_pad, scale_n_pad] uint8 — shuffled E8M0 scales for A.
         b_scale:  [N_pad, scale_n_pad] uint8 — shuffled E8M0 scales for B.
 
+    K, the contraction, must be a multiple of 256.
+
     Returns:
         out: [M, N] bfloat16.
     """
     _ensure_gemm_registered()
     M = a_packed.shape[0]
     N = b_packed.shape[0]
+    K = 2 * a_packed.shape[1]
+    if K % 256:
+        # The kernels do not fail for another K, but return NaN or garbage.
+        raise ValueError(
+            f"gemm_fp4: the contraction K={K} must be a multiple of 256, "
+            f"for A [{M}, {K}] @ B [{N}, {K}]^T")
     call = jax.ffi.ffi_call(
         "GemmFp4FwdJA",
         jax.ShapeDtypeStruct((M, N), jnp.bfloat16),

@@ -21,17 +21,25 @@ Backward
     ``_fp4_ffi_partitioned_wgrad`` with FSDP-aware ``jax.lax.psum`` sharding
     (NT-layout: contraction over the FSDP-sharded ``M_batch`` axis).
 
-``grad_out`` is dual-cast WITH Hadamard transform applied inside the fused
-HIP kernel (TE parity). Hadamard decorrelates outliers in the gradient
-distribution, tightening 70B loss convergence. Activations and weights are
-quantized WITHOUT Hadamard (their distributions are already well-behaved
-after RMSNorm + standard init).
+By default both backward GEMMs take a Hadamard transform, applied inside the
+fused HIP cast kernel over blocks of their contraction axis: ``grad_out`` and
+the operand it multiplies, the columnwise weight in ``dA`` and the columnwise
+activation in ``dB``. Hadamard decorrelates outliers in the gradient
+distribution, tightening 70B loss convergence. The transform is orthogonal, so
+it cancels in a product only when both operands carry it: on ``grad_out``
+alone it would make both gradients wrong. The forward GEMM quantizes the
+activations and weights WITHOUT Hadamard (their distributions are already
+well-behaved after RMSNorm + standard init).
 
 Env vars (advanced)
 -------------------
 ``AITER_FUSED_QUANT_HADAMARD=1``
     Apply Hadamard to ALL casts (act / weight / grad). Debug / ablation
-    knob. Default applies Hadamard ONLY to the grad cast.
+    knob. Default applies it to both operands of the two backward GEMMs.
+``JA_FP4_HADAMARD_PASSES=<comma-list of {fprop,dgrad,wgrad,grad,all,none}>``
+    The GEMMs that take the Hadamard transform, on both of their operands:
+    ``fprop`` the forward, ``dgrad`` the one of ``dA``, ``wgrad`` the one of
+    ``dB``; ``grad`` (or ``backward``) both backward GEMMs, as when unset.
 ``JA_FP4_DGRAD_PARTITION=gather``
     FSDP/Shardy-correct FP4 dgrad rollback. ``gather`` replicates the logical
     bf16 weight over N, casts the full weight locally, then runs the FP4 GEMM.
@@ -159,9 +167,9 @@ except Exception as exc:  # pragma: no cover -- build-time error path
     ) from exc
 
 
-# Hadamard "force-on for ALL casts" override. Default is grad-only.
-# AITER_FP4_HADAMARD_OFF=1 fully disables Hadamard on EVERY cast incl. grad
-# (debug/ablation; default off => unchanged grad-only / all-on behavior).
+# Hadamard "force-on for ALL casts" override. Default: both operands of the two
+# backward GEMMs. AITER_FP4_HADAMARD_OFF=1 fully disables Hadamard on EVERY cast
+# incl. grad (debug/ablation; default off => unchanged default / all-on behavior).
 _HADAMARD_NONE = os.environ.get("AITER_FP4_HADAMARD_OFF", "0") == "1"
 _HADAMARD_ALL = (os.environ.get("AITER_FUSED_QUANT_HADAMARD", "0") == "1") and not _HADAMARD_NONE
 
@@ -185,12 +193,23 @@ def _parse_hadamard_passes():
     return frozenset(p for p in passes if p in allowed)
 
 
-_HADAMARD_PASSES = _parse_hadamard_passes()
-_HADAMARD_LEGACY_GRAD = _HADAMARD_PASSES is None
-_H_FPROP = (not _HADAMARD_LEGACY_GRAD) and "fprop" in _HADAMARD_PASSES
-_H_DGRAD = (not _HADAMARD_LEGACY_GRAD) and "dgrad" in _HADAMARD_PASSES
-_H_WGRAD = (not _HADAMARD_LEGACY_GRAD) and "wgrad" in _HADAMARD_PASSES
-_H_GRAD_COMPAT = (not _HADAMARD_LEGACY_GRAD) and "grad" in _HADAMARD_PASSES
+_HADAMARD_PASSES = _HADAMARD_LEGACY_GRAD = None
+_H_FPROP = _H_DGRAD = _H_WGRAD = _H_GRAD_COMPAT = False
+
+
+def _set_hadamard_passes(passes):
+    """Sets the flags that the cast helpers read at trace time from parsed passes
+    (None: JA_FP4_HADAMARD_PASSES unset). Tests call it to switch passes."""
+    global _HADAMARD_PASSES, _HADAMARD_LEGACY_GRAD, _H_FPROP, _H_DGRAD, _H_WGRAD, _H_GRAD_COMPAT
+    _HADAMARD_PASSES = passes
+    _HADAMARD_LEGACY_GRAD = passes is None
+    _H_FPROP = (not _HADAMARD_LEGACY_GRAD) and "fprop" in passes
+    _H_DGRAD = (not _HADAMARD_LEGACY_GRAD) and "dgrad" in passes
+    _H_WGRAD = (not _HADAMARD_LEGACY_GRAD) and "wgrad" in passes
+    _H_GRAD_COMPAT = (not _HADAMARD_LEGACY_GRAD) and "grad" in passes
+
+
+_set_hadamard_passes(_parse_hadamard_passes())
 
 
 # ---------------------------------------------------------------------------
@@ -378,7 +397,7 @@ print("[ja-fp4] DGRAD cast scale_margin = %d "
       % (_SCALE_MARGIN, _OAS_MODE, _WT2D, _PACK_GATEUP_AG,
          _SR_GRAD, _SR_DGRAD_ROW, _SR_WGRAD_COL,
          _SR_ACT, _SR_WT,
-         "legacy_grad" if _HADAMARD_LEGACY_GRAD else ",".join(sorted(_HADAMARD_PASSES)),
+         "default (dgrad,wgrad)" if _HADAMARD_LEGACY_GRAD else ",".join(sorted(_HADAMARD_PASSES)),
          _DGRAD_PARTITION, _DGRAD_REUSE_FWD_COL),
       flush=True)
 
@@ -428,20 +447,25 @@ def _h_wt_row():
     return _HADAMARD_ALL if _HADAMARD_LEGACY_GRAD else _H_FPROP
 
 
-def _h_act_col():
-    return _HADAMARD_ALL if _HADAMARD_LEGACY_GRAD else _H_WGRAD
-
-
-def _h_wt_col():
-    return _HADAMARD_ALL if _HADAMARD_LEGACY_GRAD else _H_DGRAD
-
-
+# The transform is orthogonal along a GEMM's contraction, so it cancels in the
+# product when both operands carry it, and changes the product when one does.
+# Each backward GEMM therefore takes it on both operands or on neither: dgrad
+# (dA = grad_out @ B) on the rowwise gradient and the columnwise weight, wgrad
+# (dB = grad_out^T @ A) on the columnwise gradient and the columnwise activation.
 def _h_grad_row():
     return (not _HADAMARD_NONE) if _HADAMARD_LEGACY_GRAD else (_H_DGRAD or _H_GRAD_COMPAT)
 
 
+def _h_wt_col():
+    return _h_grad_row()
+
+
 def _h_grad_col():
     return (not _HADAMARD_NONE) if _HADAMARD_LEGACY_GRAD else (_H_WGRAD or _H_GRAD_COMPAT)
+
+
+def _h_act_col():
+    return _h_grad_col()
 
 
 def _cast_dual_selective(x, *, shuffle_fp4, shuffle_colwise_fp4,
@@ -495,7 +519,8 @@ def _cast_wt_raw(x, sr_key=None):
 
 
 def _cast_act_dual_raw(x, sr_key=None):
-    """Activation dual-cast: rowwise unshuffled + columnwise shuffled, no Hadamard.
+    """Activation dual-cast: rowwise unshuffled + columnwise shuffled; the columnwise
+    output takes the Hadamard transform when the wgrad GEMM does.
 
     rowwise -> A operand of fprop GEMM
     columnwise -> A operand of wgrad GEMM (via the FFI's NT-layout dB call).
@@ -515,7 +540,8 @@ def _cast_act_dual_raw(x, sr_key=None):
 
 
 def _cast_wt_dual_raw(x, sr_key=None):
-    """Weight dual-cast: rowwise shuffled + columnwise shuffled, no Hadamard.
+    """Weight dual-cast: rowwise shuffled + columnwise shuffled; the columnwise
+    output takes the Hadamard transform when the dgrad GEMM does.
 
     rowwise -> B operand of fprop GEMM
     columnwise -> B operand of dgrad GEMM (avoids re-quantization in backward).
@@ -585,7 +611,8 @@ def _cast_wt_dual_ksharded_raw(x, sr_key=None):
 
 
 def _cast_grad_dual_raw(x, sr_key=None):
-    """Grad dual-cast: rowwise unshuffled + columnwise unshuffled, Hadamard ON.
+    """Grad dual-cast: rowwise unshuffled + columnwise unshuffled, each with the
+    Hadamard transform when the GEMM it feeds takes it (both, by default).
 
     rowwise -> A operand of dgrad GEMM (dA = grad_out @ B_col).
     columnwise -> A operand of wgrad GEMM (dB = grad_out_col @ A_col^T) --
@@ -594,7 +621,8 @@ def _cast_grad_dual_raw(x, sr_key=None):
     Hadamard is applied inside the fused HIP cast kernel: a butterfly
     multiply over each 32-element block before extracting the E8M0 scale and
     packed FP4 values. This decorrelates outliers in the gradient
-    distribution. Matches TE PyTorch MXFP4 grad-quantizer default.
+    distribution. The operand that each output multiplies takes the same
+    transform, so that it cancels in the product.
     """
     return _cast_dual_selective(
         x,
@@ -660,7 +688,11 @@ def _cast_act(x):
 
 @custom_partitioning
 def _cast_wt(x):
-    return _cast_wt_raw(x)
+    # Under JA_FP4_PACK_GATEUP_AG the forward GEMM (_fp4_fwd_kgather) shuffles the
+    # weight itself, so the cast leaves it unshuffled, as its partition does.
+    # Shuffled here, the weight would reach the kernel shuffled twice wherever the
+    # cast is not partitioned, as on one device.
+    return _cast_wt_row_unshuf_raw(x) if _PACK_GATEUP_AG else _cast_wt_raw(x)
 
 
 def _cast_rowwise_infer_sharding(mesh, arg_shapes, result_shape):
@@ -760,7 +792,8 @@ def _cast_act_dual(x):
 
 @custom_partitioning
 def _cast_wt_dual(x):
-    return _cast_wt_dual_raw(x)
+    # As _cast_wt: under JA_FP4_PACK_GATEUP_AG the rowwise output is unshuffled.
+    return _cast_wt_dual_ksharded_raw(x) if _PACK_GATEUP_AG else _cast_wt_dual_raw(x)
 
 
 @custom_partitioning
@@ -1817,6 +1850,10 @@ def gemm_fp4_bf16(a, b, *, sr_key=None):
     array. The current high-level training path supports deterministic SR on
     the gradient row/column representations; activation/weight SR remains a
     low-level diagnostic.
+
+    ``K`` must be a multiple of 256, and so must ``M`` and ``N`` when it is
+    differentiated: each is the contraction of one of the three GEMMs. Under a
+    sharding, this holds for the sizes on each device.
     """
     if _SR_ACT or _SR_WT:
         raise NotImplementedError(
