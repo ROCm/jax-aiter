@@ -8,7 +8,7 @@ Forward
 -------
 ``Out[M, N] = A_bf16[M, K] @ B_bf16[N, K]^T``
 
-  - Activation ``A`` is dual-cast (rowwise unshuffled + columnwise shuffled).
+  - Activation ``A`` is dual-cast (rowwise + columnwise, both linear).
   - Weight ``B`` is dual-cast (rowwise shuffled + columnwise shuffled).
   - Forward GEMM uses rowwise FP4 of both via ``GemmFp4FwdJA``.
   - Columnwise FP4 outputs are saved as residuals for the backward pass --
@@ -21,17 +21,34 @@ Backward
     ``_fp4_ffi_partitioned_wgrad`` with FSDP-aware ``jax.lax.psum`` sharding
     (NT-layout: contraction over the FSDP-sharded ``M_batch`` axis).
 
-``grad_out`` is dual-cast WITH Hadamard transform applied inside the fused
-HIP kernel (TE parity). Hadamard decorrelates outliers in the gradient
-distribution, tightening 70B loss convergence. Activations and weights are
-quantized WITHOUT Hadamard (their distributions are already well-behaved
-after RMSNorm + standard init).
+By default both backward GEMMs take a Hadamard transform, applied inside the
+fused HIP cast kernel over blocks of their contraction axis: ``grad_out`` and
+the operand it multiplies, the columnwise weight in ``dA`` and the columnwise
+activation in ``dB``. Hadamard decorrelates outliers in the gradient
+distribution, tightening 70B loss convergence. The transform is orthogonal, so
+it cancels in a product only when both operands carry it: on ``grad_out``
+alone it would make both gradients wrong. The forward GEMM quantizes the
+activations and weights WITHOUT Hadamard (their distributions are already
+well-behaved after RMSNorm + standard init).
+
+Layouts
+-------
+The ASM kernel takes its ``B`` operand B-preshuffled and both E8M0 scales
+shuffled. Those layouts move bytes across a whole row, so a tensor in them
+cannot be split or gathered along its second dimension, as the partitioners do
+when they move an operand between shardings. The activation and gradient casts
+therefore emit linear data and scales, and each GEMM shuffles its operands
+where it runs, after any gather.
 
 Env vars (advanced)
 -------------------
 ``AITER_FUSED_QUANT_HADAMARD=1``
     Apply Hadamard to ALL casts (act / weight / grad). Debug / ablation
-    knob. Default applies Hadamard ONLY to the grad cast.
+    knob. Default applies it to both operands of the two backward GEMMs.
+``JA_FP4_HADAMARD_PASSES=<comma-list of {fprop,dgrad,wgrad,grad,all,none}>``
+    The GEMMs that take the Hadamard transform, on both of their operands:
+    ``fprop`` the forward, ``dgrad`` the one of ``dA``, ``wgrad`` the one of
+    ``dB``; ``grad`` (or ``backward``) both backward GEMMs, as when unset.
 ``JA_FP4_DGRAD_PARTITION=gather``
     FSDP/Shardy-correct FP4 dgrad rollback. ``gather`` replicates the logical
     bf16 weight over N, casts the full weight locally, then runs the FP4 GEMM.
@@ -159,9 +176,9 @@ except Exception as exc:  # pragma: no cover -- build-time error path
     ) from exc
 
 
-# Hadamard "force-on for ALL casts" override. Default is grad-only.
-# AITER_FP4_HADAMARD_OFF=1 fully disables Hadamard on EVERY cast incl. grad
-# (debug/ablation; default off => unchanged grad-only / all-on behavior).
+# Hadamard "force-on for ALL casts" override. Default: both operands of the two
+# backward GEMMs. AITER_FP4_HADAMARD_OFF=1 fully disables Hadamard on EVERY cast
+# incl. grad (debug/ablation; default off => unchanged default / all-on behavior).
 _HADAMARD_NONE = os.environ.get("AITER_FP4_HADAMARD_OFF", "0") == "1"
 _HADAMARD_ALL = (os.environ.get("AITER_FUSED_QUANT_HADAMARD", "0") == "1") and not _HADAMARD_NONE
 
@@ -185,12 +202,23 @@ def _parse_hadamard_passes():
     return frozenset(p for p in passes if p in allowed)
 
 
-_HADAMARD_PASSES = _parse_hadamard_passes()
-_HADAMARD_LEGACY_GRAD = _HADAMARD_PASSES is None
-_H_FPROP = (not _HADAMARD_LEGACY_GRAD) and "fprop" in _HADAMARD_PASSES
-_H_DGRAD = (not _HADAMARD_LEGACY_GRAD) and "dgrad" in _HADAMARD_PASSES
-_H_WGRAD = (not _HADAMARD_LEGACY_GRAD) and "wgrad" in _HADAMARD_PASSES
-_H_GRAD_COMPAT = (not _HADAMARD_LEGACY_GRAD) and "grad" in _HADAMARD_PASSES
+_HADAMARD_PASSES = _HADAMARD_LEGACY_GRAD = None
+_H_FPROP = _H_DGRAD = _H_WGRAD = _H_GRAD_COMPAT = False
+
+
+def _set_hadamard_passes(passes):
+    """Sets the flags that the cast helpers read at trace time from parsed passes
+    (None: JA_FP4_HADAMARD_PASSES unset). Tests call it to switch passes."""
+    global _HADAMARD_PASSES, _HADAMARD_LEGACY_GRAD, _H_FPROP, _H_DGRAD, _H_WGRAD, _H_GRAD_COMPAT
+    _HADAMARD_PASSES = passes
+    _HADAMARD_LEGACY_GRAD = passes is None
+    _H_FPROP = (not _HADAMARD_LEGACY_GRAD) and "fprop" in passes
+    _H_DGRAD = (not _HADAMARD_LEGACY_GRAD) and "dgrad" in passes
+    _H_WGRAD = (not _HADAMARD_LEGACY_GRAD) and "wgrad" in passes
+    _H_GRAD_COMPAT = (not _HADAMARD_LEGACY_GRAD) and "grad" in passes
+
+
+_set_hadamard_passes(_parse_hadamard_passes())
 
 
 # ---------------------------------------------------------------------------
@@ -378,7 +406,7 @@ print("[ja-fp4] DGRAD cast scale_margin = %d "
       % (_SCALE_MARGIN, _OAS_MODE, _WT2D, _PACK_GATEUP_AG,
          _SR_GRAD, _SR_DGRAD_ROW, _SR_WGRAD_COL,
          _SR_ACT, _SR_WT,
-         "legacy_grad" if _HADAMARD_LEGACY_GRAD else ",".join(sorted(_HADAMARD_PASSES)),
+         "default (dgrad,wgrad)" if _HADAMARD_LEGACY_GRAD else ",".join(sorted(_HADAMARD_PASSES)),
          _DGRAD_PARTITION, _DGRAD_REUSE_FWD_COL),
       flush=True)
 
@@ -428,26 +456,31 @@ def _h_wt_row():
     return _HADAMARD_ALL if _HADAMARD_LEGACY_GRAD else _H_FPROP
 
 
-def _h_act_col():
-    return _HADAMARD_ALL if _HADAMARD_LEGACY_GRAD else _H_WGRAD
+# The transform is orthogonal along a GEMM's contraction, so it cancels in the
+# product when both operands carry it, and changes the product when one does.
+# Each backward GEMM therefore takes it on both operands or on neither: dgrad
+# (dA = grad_out @ B) on the rowwise gradient and the columnwise weight, wgrad
+# (dB = grad_out^T @ A) on the columnwise gradient and the columnwise activation.
+def _h_grad_row():
+    return (not _HADAMARD_NONE) if _HADAMARD_LEGACY_GRAD else (_H_DGRAD or _H_GRAD_COMPAT)
 
 
 def _h_wt_col():
-    return _HADAMARD_ALL if _HADAMARD_LEGACY_GRAD else _H_DGRAD
-
-
-def _h_grad_row():
-    return (not _HADAMARD_NONE) if _HADAMARD_LEGACY_GRAD else (_H_DGRAD or _H_GRAD_COMPAT)
+    return _h_grad_row()
 
 
 def _h_grad_col():
     return (not _HADAMARD_NONE) if _HADAMARD_LEGACY_GRAD else (_H_WGRAD or _H_GRAD_COMPAT)
 
 
+def _h_act_col():
+    return _h_grad_col()
+
+
 def _cast_dual_selective(x, *, shuffle_fp4, shuffle_colwise_fp4,
                          row_hadamard, col_hadamard, row_sr, col_sr,
                          sr_key=None, sr_role=0, scale_margin=0, scale_mode=0,
-                         use_2d_scale=False):
+                         use_2d_scale=False, shuffle_scales=True):
     """Dual-cast with independent row/col Hadamard/SR in ONE fused launch.
 
     The fused dual-cast kernel takes PER-DIRECTION Hadamard + SR flags
@@ -462,6 +495,7 @@ def _cast_dual_selective(x, *, shuffle_fp4, shuffle_colwise_fp4,
         x,
         shuffle_fp4=shuffle_fp4,
         shuffle_colwise_fp4=shuffle_colwise_fp4,
+        shuffle_scales=shuffle_scales,
         use_hadamard=row_hadamard,
         use_hadamard_col=col_hadamard,
         use_sr=row_sr,
@@ -475,11 +509,12 @@ def _cast_dual_selective(x, *, shuffle_fp4, shuffle_colwise_fp4,
 
 
 def _cast_act_raw(x, sr_key=None):
-    """Activation cast: rowwise only, unshuffled, no Hadamard.
+    """Activation cast: rowwise only, linear data and scales.
 
     Used by the forward-only primal path (no autograd).
     """
-    return _cast_mxfp4_op(x, shuffle_fp4=False, use_hadamard=_h_act_row(),
+    return _cast_mxfp4_op(x, shuffle_fp4=False, shuffle_scales=False,
+                          use_hadamard=_h_act_row(),
                           use_sr=_SR_ACT, sr_key=sr_key,
                           sr_role=_SR_ROLE_ACT, scale_mode=_OAS_MODE)
 
@@ -495,15 +530,18 @@ def _cast_wt_raw(x, sr_key=None):
 
 
 def _cast_act_dual_raw(x, sr_key=None):
-    """Activation dual-cast: rowwise unshuffled + columnwise shuffled, no Hadamard.
+    """Activation dual-cast: rowwise + columnwise, linear data and scales, which the
+    GEMMs shuffle; the columnwise output takes the Hadamard transform when the
+    wgrad GEMM does.
 
     rowwise -> A operand of fprop GEMM
-    columnwise -> A operand of wgrad GEMM (via the FFI's NT-layout dB call).
+    columnwise -> B operand of wgrad GEMM (via the FFI's NT-layout dB call).
     """
     return _cast_dual_selective(
         x,
         shuffle_fp4=False,
-        shuffle_colwise_fp4=True,
+        shuffle_colwise_fp4=False,
+        shuffle_scales=False,
         row_hadamard=_h_act_row(),
         col_hadamard=_h_act_col(),
         row_sr=_SR_ACT,
@@ -515,7 +553,8 @@ def _cast_act_dual_raw(x, sr_key=None):
 
 
 def _cast_wt_dual_raw(x, sr_key=None):
-    """Weight dual-cast: rowwise shuffled + columnwise shuffled, no Hadamard.
+    """Weight dual-cast: rowwise shuffled + columnwise shuffled; the columnwise
+    output takes the Hadamard transform when the dgrad GEMM does.
 
     rowwise -> B operand of fprop GEMM
     columnwise -> B operand of dgrad GEMM (avoids re-quantization in backward).
@@ -585,7 +624,9 @@ def _cast_wt_dual_ksharded_raw(x, sr_key=None):
 
 
 def _cast_grad_dual_raw(x, sr_key=None):
-    """Grad dual-cast: rowwise unshuffled + columnwise unshuffled, Hadamard ON.
+    """Grad dual-cast: rowwise + columnwise, linear data and scales, which the GEMMs
+    shuffle, each with the Hadamard transform when the GEMM it feeds takes it
+    (both, by default).
 
     rowwise -> A operand of dgrad GEMM (dA = grad_out @ B_col).
     columnwise -> A operand of wgrad GEMM (dB = grad_out_col @ A_col^T) --
@@ -594,12 +635,14 @@ def _cast_grad_dual_raw(x, sr_key=None):
     Hadamard is applied inside the fused HIP cast kernel: a butterfly
     multiply over each 32-element block before extracting the E8M0 scale and
     packed FP4 values. This decorrelates outliers in the gradient
-    distribution. Matches TE PyTorch MXFP4 grad-quantizer default.
+    distribution. The operand that each output multiplies takes the same
+    transform, so that it cancels in the product.
     """
     return _cast_dual_selective(
         x,
         shuffle_fp4=False,
         shuffle_colwise_fp4=False,
+        shuffle_scales=False,
         row_hadamard=_h_grad_row(),
         col_hadamard=_h_grad_col(),
         row_sr=_SR_DGRAD_ROW,
@@ -660,7 +703,11 @@ def _cast_act(x):
 
 @custom_partitioning
 def _cast_wt(x):
-    return _cast_wt_raw(x)
+    # Under JA_FP4_PACK_GATEUP_AG the forward GEMM (_fp4_fwd_kgather) shuffles the
+    # weight itself, so the cast leaves it unshuffled, as its partition does.
+    # Shuffled here, the weight would reach the kernel shuffled twice wherever the
+    # cast is not partitioned, as on one device.
+    return _cast_wt_row_unshuf_raw(x) if _PACK_GATEUP_AG else _cast_wt_raw(x)
 
 
 def _cast_rowwise_infer_sharding(mesh, arg_shapes, result_shape):
@@ -760,7 +807,8 @@ def _cast_act_dual(x):
 
 @custom_partitioning
 def _cast_wt_dual(x):
-    return _cast_wt_dual_raw(x)
+    # As _cast_wt: under JA_FP4_PACK_GATEUP_AG the rowwise output is unshuffled.
+    return _cast_wt_dual_ksharded_raw(x) if _PACK_GATEUP_AG else _cast_wt_dual_raw(x)
 
 
 @custom_partitioning
@@ -954,7 +1002,8 @@ def gemm_fp4(a, b, a_scale, b_scale):
 
 @custom_partitioning
 def _fp4_ffi_partitioned(a_packed, b_packed, a_scale, b_scale):
-    return _gemm_fp4_ffi(a_packed, b_packed, a_scale, b_scale)
+    # The activation's scale arrives linear (see Layouts in the module docstring).
+    return _gemm_fp4_ffi(a_packed, b_packed, e8m0_shuffle(a_scale), b_scale)
 
 
 def _resolve_fp4_specs(arg_shapes):
@@ -987,7 +1036,7 @@ def _fp4_partition(mesh, arg_shapes, result_shape):
     out_pspec = P(m_axis, n_axis)
 
     def _lowered(a_packed, b_packed, a_scale, b_scale):
-        return _gemm_fp4_ffi(a_packed, b_packed, a_scale, b_scale)
+        return _gemm_fp4_ffi(a_packed, b_packed, e8m0_shuffle(a_scale), b_scale)
 
     return (mesh, _lowered,
             NamedSharding(mesh, out_pspec),
@@ -1053,7 +1102,7 @@ def _fp4_partition_ag(mesh, arg_shapes, result_shape):
         bs_full = jax.lax.all_gather(b_scale, ag_axis, axis=1, tiled=True)
         b_sh = shuffle_weight(b_full)
         bs_sh = e8m0_shuffle(bs_full)
-        return _gemm_fp4_ffi(a_packed, b_sh, a_scale, bs_sh)
+        return _gemm_fp4_ffi(a_packed, b_sh, e8m0_shuffle(a_scale), bs_sh)
 
     return (mesh, _lowered,
             NamedSharding(mesh, out_pspec),
@@ -1097,7 +1146,7 @@ else:
 # are unchanged. Used ONLY for the fprop (dgrad/wgrad keep their own partitions).
 
 def _fwd_kgather_local(a_packed, b_unshuf, a_scale, b_scale_lin):
-    """Forward FP4 GEMM from an UNSHUFFLED packed weight + LINEAR E8M0 scale.
+    """Forward FP4 GEMM from an UNSHUFFLED packed weight + LINEAR E8M0 scales.
 
     Applies the ASM B-preshuffle (`shuffle_weight` / `e8m0_shuffle`) locally, then the
     FP4 GEMM. When b's K is FSDP-sharded the partitioner/rule gathers b to full K FIRST
@@ -1105,7 +1154,7 @@ def _fwd_kgather_local(a_packed, b_unshuf, a_scale, b_scale_lin):
     boundary), so the shuffle always runs on the full-K weight.
     """
     return _gemm_fp4_ffi(a_packed, shuffle_weight(b_unshuf),
-                         a_scale, e8m0_shuffle(b_scale_lin))
+                         e8m0_shuffle(a_scale), e8m0_shuffle(b_scale_lin))
 
 
 @custom_partitioning
@@ -1142,7 +1191,7 @@ def _fp4_fwd_kgather_partition(mesh, arg_shapes, result_shape):
             b_full = jax.lax.all_gather(b_unshuf, b_k, axis=1, tiled=True)
             bs_full = jax.lax.all_gather(b_scale_lin, b_k, axis=1, tiled=True)
             return _gemm_fp4_ffi(a_packed, shuffle_weight(b_full),
-                                 a_scale, e8m0_shuffle(bs_full))
+                                 e8m0_shuffle(a_scale), e8m0_shuffle(bs_full))
 
         return (mesh, _lowered,
                 NamedSharding(mesh, out_pspec),
@@ -1270,7 +1319,7 @@ def _fp4_dgrad_kgather_local(go_row, colb_unshuf, go_row_s, colb_scale_lin):
     # colb arrives FULL (gathered by the partitioner), UNSHUFFLED -> re-apply the ASM
     # B-preshuffle here so the shuffle survives shardy=True, then the FP4 GEMM.
     return _gemm_fp4_ffi(go_row, shuffle_weight(colb_unshuf),
-                         go_row_s, e8m0_shuffle(colb_scale_lin))
+                         e8m0_shuffle(go_row_s), e8m0_shuffle(colb_scale_lin))
 
 
 @custom_partitioning
@@ -1319,7 +1368,7 @@ def _fp4_dgrad_kgather_partition(mesh, arg_shapes, result_shape):
         if cbs_mesh is not None:
             colb_scale_lin = jax.lax.all_gather(colb_scale_lin, cbs_mesh, axis=cbs_ax, tiled=True)
         return _gemm_fp4_ffi(go_row, shuffle_weight(colb_unshuf),
-                             go_row_s, e8m0_shuffle(colb_scale_lin))
+                             e8m0_shuffle(go_row_s), e8m0_shuffle(colb_scale_lin))
 
     return (mesh, _lowered,
             NamedSharding(mesh, out_pspec),
@@ -1345,19 +1394,29 @@ _fp4_dgrad_kgather.def_partition(
 # ---------------------------------------------------------------------------
 # FP4 GEMM wgrad (NT layout, M_batch is contraction -- FSDP-sharded).
 #
-# A = grad_col_fp4   [N, M/2]   (grad_out columnwise, unshuffled)
-# B = input_col_fp4  [K, M/2]   (input columnwise, B-preshuffled)
+# A = grad_col_fp4   [N, M/2]   (grad_out columnwise, linear)
+# B = input_col_fp4  [K, M/2]   (input columnwise, linear; B-preshuffled here)
 # OUT = dB           [N, K]
 #
 # Differs from the fprop/dgrad partition in that the contraction axis (M)
 # is FSDP-sharded; the partition callback emits ``jax.lax.psum`` across the
 # FSDP mesh axis to reduce partial results. XLA lowers psum to all-reduce
 # or reduce-scatter depending on output sharding.
+#
+# M is the second dimension of all four operands, so they arrive linear and are
+# shuffled in the local computation: the partitioner can then move them between
+# shardings. It must when Shardy splits the activation on its hidden dimension,
+# whose columnwise cast then arrives with all of M.
 # ---------------------------------------------------------------------------
 
+def _wgrad_local(a_packed, b_lin, a_scale_lin, b_scale_lin):
+    return _gemm_fp4_ffi(a_packed, shuffle_weight(b_lin),
+                         e8m0_shuffle(a_scale_lin), e8m0_shuffle(b_scale_lin))
+
+
 @custom_partitioning
-def _fp4_ffi_partitioned_wgrad(a_packed, b_packed, a_scale, b_scale):
-    return _gemm_fp4_ffi(a_packed, b_packed, a_scale, b_scale)
+def _fp4_ffi_partitioned_wgrad(a_packed, b_lin, a_scale_lin, b_scale_lin):
+    return _wgrad_local(a_packed, b_lin, a_scale_lin, b_scale_lin)
 
 
 def _extract_fsdp_axis(spec, dim_index):
@@ -1366,59 +1425,55 @@ def _extract_fsdp_axis(spec, dim_index):
     return spec[dim_index]
 
 
-def _fp4_wgrad_infer_sharding(mesh, arg_shapes, result_shape):
+def _mesh_axes(axis):
+    """A dimension's mesh axes, as a tuple: () when it is not sharded."""
+    if axis is None:
+        return ()
+    return tuple(axis) if isinstance(axis, tuple) else (axis,)
+
+
+def _spec_entry(axes):
+    return None if not axes else axes[0] if len(axes) == 1 else axes
+
+
+def _fp4_wgrad_axes(arg_shapes):
+    """The mesh axes of N (A's rows), K (B's rows) and the contraction M.
+
+    M keeps the gradient's sharding, else the activation's. N and K drop the axes
+    already taken, as no mesh axis can shard two dimensions: Shardy can split the
+    activation on K over the axis that splits the gradient on M.
+    """
     a_spec = _get_spec(arg_shapes[0])
     b_spec = _get_spec(arg_shapes[1])
-    n_axis = a_spec[0] if a_spec is not None and len(a_spec) >= 1 else None
-    k_axis = b_spec[0] if b_spec is not None and len(b_spec) >= 1 else None
-    return NamedSharding(mesh, P(n_axis, k_axis))
+    m = (_mesh_axes(_extract_fsdp_axis(a_spec, 1))
+         or _mesh_axes(_extract_fsdp_axis(b_spec, 1)))
+    n = tuple(ax for ax in _mesh_axes(_extract_fsdp_axis(a_spec, 0)) if ax not in m)
+    k = tuple(ax for ax in _mesh_axes(_extract_fsdp_axis(b_spec, 0))
+              if ax not in m and ax not in n)
+    return n, k, m
+
+
+def _fp4_wgrad_infer_sharding(mesh, arg_shapes, result_shape):
+    n, k, _ = _fp4_wgrad_axes(arg_shapes)
+    return NamedSharding(mesh, P(_spec_entry(n), _spec_entry(k)))
 
 
 def _fp4_wgrad_partition(mesh, arg_shapes, result_shape):
-    a_spec = _get_spec(arg_shapes[0])
-    b_spec = _get_spec(arg_shapes[1])
+    n, k, m = _fp4_wgrad_axes(arg_shapes)
+    a_pspec = P(_spec_entry(n), _spec_entry(m))
+    b_pspec = P(_spec_entry(k), _spec_entry(m))
+    out_pspec = P(_spec_entry(n), _spec_entry(k))
 
-    n_axis = _extract_fsdp_axis(a_spec, 0)
-    k_axis = _extract_fsdp_axis(b_spec, 0)
-    m_axis_a = _extract_fsdp_axis(a_spec, 1)
-    m_axis_b = _extract_fsdp_axis(b_spec, 1)
-
-    m_axis = m_axis_a if m_axis_a is not None else m_axis_b
-    if m_axis_a is not None and m_axis_b is not None and m_axis_a != m_axis_b:
-        m_axis = m_axis_a
-
-    n_set = (set(n_axis) if isinstance(n_axis, tuple)
-             else {n_axis} if n_axis is not None else set())
-    k_set = (set(k_axis) if isinstance(k_axis, tuple)
-             else {k_axis} if k_axis is not None else set())
-    if n_set & k_set:
-        remaining = k_set - n_set
-        k_axis = (next(iter(remaining)) if len(remaining) == 1
-                  else tuple(sorted(remaining)) if remaining else None)
-
-    a_pspec = P(n_axis, m_axis)
-    b_pspec = P(k_axis, m_axis)
-    s_a_pspec = P(n_axis, m_axis)
-    s_b_pspec = P(k_axis, m_axis)
-    out_pspec = P(n_axis, k_axis)
-
-    if m_axis is None:
-        psum_axes = ()
-    elif isinstance(m_axis, tuple):
-        psum_axes = m_axis
-    else:
-        psum_axes = (m_axis,)
-
-    def _lowered(a_packed, b_packed, a_scale, b_scale):
-        partial = _gemm_fp4_ffi(a_packed, b_packed, a_scale, b_scale)
-        if psum_axes:
-            partial = jax.lax.psum(partial, axis_name=psum_axes)
+    def _lowered(a_packed, b_lin, a_scale_lin, b_scale_lin):
+        partial = _wgrad_local(a_packed, b_lin, a_scale_lin, b_scale_lin)
+        if m:
+            partial = jax.lax.psum(partial, axis_name=m)
         return partial
 
     return (mesh, _lowered,
             NamedSharding(mesh, out_pspec),
             (NamedSharding(mesh, a_pspec), NamedSharding(mesh, b_pspec),
-             NamedSharding(mesh, s_a_pspec), NamedSharding(mesh, s_b_pspec)))
+             NamedSharding(mesh, a_pspec), NamedSharding(mesh, b_pspec)))
 
 
 # Shardy rule: the M (token/batch) axis is the CONTRACTION and is FSDP-sharded,
@@ -1460,7 +1515,7 @@ _fp4_ffi_partitioned_wgrad.def_partition(
 def _dgrad_gather_local(go_row, go_row_s, b, sr_key):
     """Single-device FP4 dgrad from an existing grad cast + full bf16 weight."""
     _, _, col_b, col_b_s = _cast_wt_dual_raw(b, sr_key)
-    return _gemm_fp4_ffi(go_row, col_b, go_row_s, col_b_s)
+    return _gemm_fp4_ffi(go_row, col_b, e8m0_shuffle(go_row_s), col_b_s)
 
 
 @custom_partitioning
@@ -1817,6 +1872,10 @@ def gemm_fp4_bf16(a, b, *, sr_key=None):
     array. The current high-level training path supports deterministic SR on
     the gradient row/column representations; activation/weight SR remains a
     low-level diagnostic.
+
+    ``K`` must be a multiple of 256, and so must ``M`` and ``N`` when it is
+    differentiated: each is the contraction of one of the three GEMMs. Under a
+    sharding, this holds for the sizes on each device.
     """
     if _SR_ACT or _SR_WT:
         raise NotImplementedError(
